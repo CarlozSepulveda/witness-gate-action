@@ -1,0 +1,4 @@
+﻿__pycache__/
+*.pyc
+witness_gate_*certificate.json
+actas/

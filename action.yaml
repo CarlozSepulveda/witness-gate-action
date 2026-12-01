@@ -1,16 +1,17 @@
-name: "Witness Gate v0.7"
-description: "Detecta derivas de configuración entre YAML y código Python con procedencia AST y sello SHA-256."
+name: "Witness Gate v0.8"
+description: "Auditoria determinista de derivas de configuracion (YAML/JSON) y equivalencia formal de reglas Python (AST -> MILP) con sello SHA-256."
 
 inputs:
   mode:
-    description: "Modo de auditoría: parser-diff o json-yaml-roundtrip"
+    description: "Modo de auditoria: parser-diff, json-yaml-roundtrip o rule-equiv"
     required: false
     default: "parser-diff"
   config_file:
-    description: "Ruta al archivo YAML o JSON a revisar"
-    required: true
+    description: "Ruta al archivo YAML o JSON a revisar (modos parser-diff / json-yaml-roundtrip)"
+    required: false
+    default: ""
   consumer_target:
-    description: "Archivo .py o carpeta del proyecto a revisar"
+    description: "Archivo .py o carpeta del proyecto a revisar (modos YAML/JSON)"
     required: false
     default: "."
   output_file:
@@ -18,9 +19,29 @@ inputs:
     required: false
     default: "witness_gate_certificate.json"
   include_tests:
-    description: "Si es true, incluye carpetas tests/ y examples/"
+    description: "Si es true, incluye carpetas tests/ y examples/ (modos YAML/JSON)"
     required: false
     default: "false"
+  rule_v1:
+    description: "Ruta al archivo Python de referencia v1 (modo rule-equiv)"
+    required: false
+    default: ""
+  rule_v2:
+    description: "Ruta al archivo Python candidato v2 (modo rule-equiv)"
+    required: false
+    default: ""
+  rule_func:
+    description: "Nombre de la funcion a comparar (opcional, autodetectada si es unica)"
+    required: false
+    default: ""
+  rule_model:
+    description: "Nombre del modelo de dominio @dataclass o Pydantic (opcional)"
+    required: false
+    default: ""
+  rule_tol:
+    description: "Tolerancia minima de divergencia |v1 - v2| (default: 0.01)"
+    required: false
+    default: "0.01"
 
 runs:
   using: "composite"
@@ -30,20 +51,43 @@ runs:
       with:
         python-version: "3.11"
 
-    - name: Instalar dependencias (PyYAML y ruamel.yaml)
+    - name: Instalar dependencias (modo YAML/JSON)
+      if: ${{ inputs.mode != 'rule-equiv' }}
       shell: bash
       run: pip install pyyaml ruamel.yaml
 
-    - name: Ejecutar Witness Gate v0.7
+    - name: Instalar dependencias (modo rule-equiv)
+      if: ${{ inputs.mode == 'rule-equiv' }}
+      shell: bash
+      run: pip install numpy scipy pydantic
+
+    - name: Ejecutar Witness Gate (YAML/JSON AST)
+      if: ${{ inputs.mode != 'rule-equiv' }}
       shell: bash
       run: |
+        if [ -z "${{ inputs.config_file }}" ]; then
+          echo "ERROR: Debes especificar 'config_file' para el modo ${{ inputs.mode }}."
+          exit 1
+        fi
         EXTRA_FLAG=""
         if [ "${{ inputs.include_tests }}" = "true" ]; then
           EXTRA_FLAG="--include-tests"
         fi
-        python "${{ github.action_path }}/witness_gate.py" \
-          "${{ inputs.mode }}" \
-          "${{ inputs.config_file }}" \
-          "${{ inputs.consumer_target }}" \
-          "${{ inputs.output_file }}" \
-          $EXTRA_FLAG
+        python "${{ github.action_path }}/witness_gate.py"           "${{ inputs.mode }}"           "${{ inputs.config_file }}"           "${{ inputs.consumer_target }}"           "${{ inputs.output_file }}"           $EXTRA_FLAG
+
+    - name: Ejecutar Witness Gate (Equivalencia Formal AST -> MILP)
+      if: ${{ inputs.mode == 'rule-equiv' }}
+      shell: bash
+      run: |
+        if [ -z "${{ inputs.rule_v1 }}" ] || [ -z "${{ inputs.rule_v2 }}" ]; then
+          echo "ERROR: Debes especificar 'rule_v1' y 'rule_v2' para el modo rule-equiv."
+          exit 1
+        fi
+        ARGS=()
+        if [ -n "${{ inputs.rule_func }}" ]; then
+          ARGS+=(--func "${{ inputs.rule_func }}")
+        fi
+        if [ -n "${{ inputs.rule_model }}" ]; then
+          ARGS+=(--model "${{ inputs.rule_model }}")
+        fi
+        python "${{ github.action_path }}/witness_gate_cascade.py"           "${{ inputs.rule_v1 }}"           "${{ inputs.rule_v2 }}"           --tol "${{ inputs.rule_tol }}"           --out "${{ inputs.output_file }}"           "${ARGS[@]}"

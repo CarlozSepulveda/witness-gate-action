@@ -1,4 +1,4 @@
-name: "Auditoría Witness Gate"
+name: "Auditoria Witness Gate"
 
 on:
   pull_request:
@@ -10,10 +10,10 @@ jobs:
   revisar-configuracion:
     runs-on: ubuntu-latest
     steps:
-      - name: Descargar el código del repositorio
+      - name: Descargar el codigo del repositorio
         uses: actions/checkout@v4
 
-      - name: Correr Witness Gate v0.7
+      - name: Correr Witness Gate (YAML parser-diff)
         uses: ./
         with:
           mode: "parser-diff"
@@ -21,3 +21,17 @@ jobs:
           consumer_target: "."
           output_file: "witness_gate_certificate.json"
           include_tests: "false"
+
+  revisar-reglas-formales:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Descargar el codigo del repositorio
+        uses: actions/checkout@v4
+
+      - name: Correr Witness Gate (rule-equiv SII UNSAT)
+        uses: ./
+        with:
+          mode: "rule-equiv"
+          rule_v1: "examples/igc_acumulado.py"
+          rule_v2: "examples/igc_tabla_sii_ok.py"
+          output_file: "witness_gate_rule_certificate.json"
