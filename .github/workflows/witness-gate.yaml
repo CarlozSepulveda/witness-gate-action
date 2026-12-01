@@ -1,0 +1,23 @@
+name: "Auditoría Witness Gate"
+
+on:
+  pull_request:
+    branches: [ "main" ]
+  push:
+    branches: [ "main" ]
+
+jobs:
+  revisar-configuracion:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Descargar el código del repositorio
+        uses: actions/checkout@v4
+
+      - name: Correr Witness Gate v0.7
+        uses: ./
+        with:
+          mode: "parser-diff"
+          config_file: "config.yaml"
+          consumer_target: "."
+          output_file: "witness_gate_certificate.json"
+          include_tests: "false"

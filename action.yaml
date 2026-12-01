@@ -1,0 +1,49 @@
+name: "Witness Gate v0.7"
+description: "Detecta derivas de configuración entre YAML y código Python con procedencia AST y sello SHA-256."
+
+inputs:
+  mode:
+    description: "Modo de auditoría: parser-diff o json-yaml-roundtrip"
+    required: false
+    default: "parser-diff"
+  config_file:
+    description: "Ruta al archivo YAML o JSON a revisar"
+    required: true
+  consumer_target:
+    description: "Archivo .py o carpeta del proyecto a revisar"
+    required: false
+    default: "."
+  output_file:
+    description: "Nombre del certificado JSON de salida"
+    required: false
+    default: "witness_gate_certificate.json"
+  include_tests:
+    description: "Si es true, incluye carpetas tests/ y examples/"
+    required: false
+    default: "false"
+
+runs:
+  using: "composite"
+  steps:
+    - name: Preparar Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: "3.11"
+
+    - name: Instalar dependencias (PyYAML y ruamel.yaml)
+      shell: bash
+      run: pip install pyyaml ruamel.yaml
+
+    - name: Ejecutar Witness Gate v0.7
+      shell: bash
+      run: |
+        EXTRA_FLAG=""
+        if [ "${{ inputs.include_tests }}" = "true" ]; then
+          EXTRA_FLAG="--include-tests"
+        fi
+        python "${{ github.action_path }}/witness_gate.py" \
+          "${{ inputs.mode }}" \
+          "${{ inputs.config_file }}" \
+          "${{ inputs.consumer_target }}" \
+          "${{ inputs.output_file }}" \
+          $EXTRA_FLAG
