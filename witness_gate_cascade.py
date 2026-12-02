@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Witness Gate v1.1-cli — Auditoría Formal Determinista en Cascada (AST Simbólico + MILP)
+Witness Gate v0.9 (v1.2-cli) — Auditoría Formal Determinista en Cascada (AST Simbólico + MILP + Diagnóstico Mínimo)
 =======================================================================================
 Uso estándar:
     python witness_gate_cascade.py <archivo_v1.py> <archivo_v2.py>
@@ -32,6 +32,7 @@ import importlib.util
 import inspect
 import json
 import math
+import os
 import sys
 import time
 from dataclasses import fields, is_dataclass
@@ -488,12 +489,13 @@ def extract_paths(fn, vars_info: list[dict]):
 
                 true_states = []
                 false_states = []
-                for lbl, env, conjs in states:
+                for trail, env, conjs in states:
                     t_list, f_list = eval_cond_dnf(stmt.test, env, conjs, vars_info, var_idx, is_int_arr)
+                    base_trail = [t for t in trail if t != "root"]
                     for tc in t_list:
-                        true_states.append((if_lbl, dict(env), tc))
+                        true_states.append((base_trail + [if_lbl], dict(env), tc))
                     for fc in f_list:
-                        false_states.append((f"else({guard_str})", dict(env), fc))
+                        false_states.append((base_trail + [f"else({guard_str})"], dict(env), fc))
 
                 if true_states:
                     reachable_if_labels.add(if_lbl)
@@ -512,7 +514,7 @@ def extract_paths(fn, vars_info: list[dict]):
 
         return returned, states
 
-    live_paths, _ = exec_block(fdef.body, [("root", {}, [])])
+    live_paths, _ = exec_block(fdef.body, [(["root"], {}, [])])
     dead_branches = sorted(lbl for lbl in all_if_labels if lbl not in reachable_if_labels)
     return live_paths, dead_branches, guards_info
 
@@ -595,22 +597,146 @@ def layer2_zero_rng_scan(m1, m2, vars_info, fn1, fn2, n_quasi=2048, diff_tol=1e-
     }, elapsed_ms
 
 
+
+def format_affine_expr(vec: np.ndarray, const: float, vars_info: list[dict]) -> str:
+    terms = []
+    for i, v in enumerate(vars_info):
+        coeff = float(vec[i])
+        if abs(coeff) < 1e-12:
+            continue
+        if abs(coeff - 1.0) < 1e-9:
+            terms.append(v["name"])
+        elif abs(coeff + 1.0) < 1e-9:
+            terms.append(f"-{v['name']}")
+        else:
+            terms.append(f"{round(coeff, 6)}*{v['name']}")
+    if abs(const) >= 1e-12 or not terms:
+        terms.append(f"{round(float(const), 6)}")
+    expr = " + ".join(terms).replace("+ -", "- ")
+    return expr
+
+
+def build_conflict_diagnosis(
+    trail1: list[str],
+    trail2: list[str],
+    conjs_conflict: list[tuple],
+    ret1: tuple[np.ndarray, float],
+    ret2: tuple[np.ndarray, float],
+    vars_info: list[dict],
+    witness: dict[str, Any],
+    y1: float,
+    y2: float,
+    diff: float,
+) -> dict[str, Any]:
+    """
+    Extrae el par mínimo de condiciones en conflicto y calcula el ancho exacto
+    de la ventana de divergencia por variable vía HiGHS.
+    """
+    windows = {}
+    n_vars = len(vars_info)
+    for i, v in enumerate(vars_info):
+        c_min = np.zeros(n_vars, dtype=np.float64)
+        c_min[i] = 1.0
+        ok_lo, x_lo = solve_milp(conjs_conflict, vars_info, c_obj=c_min)
+        ok_hi, x_hi = solve_milp(conjs_conflict, vars_info, c_obj=-c_min)
+        if ok_lo and ok_hi:
+            lo = float(x_lo[i])
+            hi = float(x_hi[i])
+            width = max(0.0, hi - lo)
+            windows[v["name"]] = {
+                "min": int(round(lo)) if v["is_int"] else round(lo, 6),
+                "max": int(round(hi)) if v["is_int"] else round(hi, 6),
+                "width": int(round(width)) if v["is_int"] else round(width, 6),
+            }
+
+    guard_v1 = " AND ".join(trail1) if trail1 else "root"
+    guard_v2 = " AND ".join(trail2) if trail2 else "root"
+    active_v1 = trail1[-1] if trail1 else "root"
+    active_v2 = trail2[-1] if trail2 else "root"
+
+    # Identificar la ventana más acotada (típica de brecha de frontera) para la frase plana
+    window_phrases = []
+    for vname, w in windows.items():
+        window_phrases.append(f"{vname} en [{w['min']}, {w['max']}] (ancho {w['width']})")
+    win_text = "; ".join(window_phrases) if window_phrases else str(witness)
+
+    summary_es = (
+        f"Conflicto entre rama v1 [{active_v1}] y rama v2 [{active_v2}]: "
+        f"genera una ventana de divergencia en {win_text} "
+        f"con exposición máxima {round(diff, 6)} (v1={round(y1, 6)}, v2={round(y2, 6)})."
+    )
+
+    return {
+        "branch_v1_active": active_v1,
+        "branch_v2_active": active_v2,
+        "branch_v1_full_trail": guard_v1,
+        "branch_v2_full_trail": guard_v2,
+        "return_expr_v1": format_affine_expr(ret1[0], ret1[1], vars_info),
+        "return_expr_v2": format_affine_expr(ret2[0], ret2[1], vars_info),
+        "conflict_windows": windows,
+        "summary_es": summary_es,
+    }
+
+
+def render_step_summary_md(canonical_payload: dict[str, Any], cert_sha256: str) -> str:
+    verdict = canonical_payload["final_verdict"]
+    exit_code = canonical_payload["exit_code"]
+    inp = canonical_payload["inputs"]
+    exposure = canonical_payload["max_exposure_found"]
+    witness = canonical_payload["final_witness"]
+    diag = canonical_payload.get("conflict_diagnosis")
+
+    badge = "✅ APROBADO (UNSAT)" if exit_code == 0 else ("❌ BLOQUEADO (DIVERGENCIA)" if exit_code == 1 else "⚠️ NO CONCLUYENTE")
+    lines = [
+        f"## Witness Gate v0.9 — {badge}",
+        "",
+        "| Campo | Valor |",
+        "| :--- | :--- |",
+        f"| **Regla v1** | `{inp['file_v1_name']}` (`{inp['func_v1']}`) |",
+        f"| **Regla v2** | `{inp['file_v2_name']}` (`{inp['func_v2']}`) |",
+        f"| **Veredicto** | `{verdict}` (`exit={exit_code}`) |",
+        f"| **Exposición máxima** | `{exposure}` (tolerancia `{inp['diff_tol']}`) |",
+        f"| **Sello SHA-256** | `{cert_sha256}` |",
+        "",
+    ]
+    if diag:
+        lines.extend([
+            "### Diagnóstico Mínimo de Conflicto",
+            f"> {diag['summary_es']}",
+            "",
+            "| Dimensión | v1 (Referencia) | v2 (Candidato) |",
+            "| :--- | :--- | :--- |",
+            f"| **Condición activa** | `{diag['branch_v1_active']}` | `{diag['branch_v2_active']}` |",
+            f"| **Expresión de retorno** | `{diag['return_expr_v1']}` | `{diag['return_expr_v2']}` |",
+            "",
+            f"**Punto testigo exacto:** `{witness}`",
+            "",
+        ])
+    elif witness is not None:
+        lines.extend([
+            f"**Punto testigo exacto (Capa 2):** `{witness}`",
+            "",
+        ])
+    return "\n".join(lines) + "\n"
+
 def layer3_adversarial_milp(m1, m2, vars_info, live1, live2, fn1, fn2, diff_tol=1e-2):
     t0 = time.perf_counter()
     worst_diff = 0.0
     worst_witness = None
     worst_y = (0.0, 0.0)
+    worst_meta = None
     pairs_checked = 0
 
-    for _, c1, (rv1, rc1) in live1:
-        for _, c2, (rv2, rc2) in live2:
+    for trail1, c1, (rv1, rc1) in live1:
+        for trail2, c2, (rv2, rc2) in live2:
             dv = rv1 - rv2
             dc = rc1 - rc2
             if np.all(np.abs(dv) < 1e-12) and abs(dc) < diff_tol:
                 continue
             pairs_checked += 1
             for c_obj, extra in [(-dv, (-dv, dc - diff_tol)), (dv, (dv, -dc - diff_tol))]:
-                ok, x_sol = solve_milp(c1 + c2 + [extra], vars_info, c_obj=c_obj)
+                conjs_all = c1 + c2 + [extra]
+                ok, x_sol = solve_milp(conjs_all, vars_info, c_obj=c_obj)
                 if ok:
                     payload = vec_to_payload(x_sol, vars_info)
                     y1 = float(fn1(m1(**payload)))
@@ -620,9 +746,14 @@ def layer3_adversarial_milp(m1, m2, vars_info, live1, live2, fn1, fn2, diff_tol=
                         worst_diff = diff
                         worst_witness = payload
                         worst_y = (round(y1, 6), round(y2, 6))
+                        worst_meta = (trail1, trail2, conjs_all, (rv1, rc1), (rv2, rc2))
 
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
     if worst_witness is not None:
+        t1, t2, c_conf, r1, r2 = worst_meta
+        diag = build_conflict_diagnosis(
+            t1, t2, c_conf, r1, r2, vars_info, worst_witness, worst_y[0], worst_y[1], worst_diff
+        )
         return {
             "status": "ADVERSARIAL_COUNTEREXAMPLE_PROVED",
             "live_paths": [len(live1), len(live2)],
@@ -631,6 +762,7 @@ def layer3_adversarial_milp(m1, m2, vars_info, live1, live2, fn1, fn2, diff_tol=
             "y1": worst_y[0],
             "y2": worst_y[1],
             "witness": worst_witness,
+            "conflict_diagnosis": diag,
         }, elapsed_ms
 
     return {
@@ -639,6 +771,7 @@ def layer3_adversarial_milp(m1, m2, vars_info, live1, live2, fn1, fn2, diff_tol=
         "pairs_checked": pairs_checked,
         "worst_case_diff": 0.0,
         "witness": None,
+        "conflict_diagnosis": None,
     }, elapsed_ms
 
 
@@ -656,6 +789,7 @@ def main() -> int:
     parser.add_argument("--tol", type=float, default=1e-2, help="Tolerancia mínima de divergencia |v1 - v2| (default: 0.01)")
     parser.add_argument("--quasi", type=int, default=2048, help="Puntos deterministas Kronecker en Capa 2 (default: 2048)")
     parser.add_argument("--out", default="witness_gate_v1_certificate.json", help="Archivo JSON de salida")
+    parser.add_argument("--summary-md", default=None, help="Ruta opcional para guardar resumen Markdown (además de GITHUB_STEP_SUMMARY)")
     args = parser.parse_args()
 
     t_all = time.perf_counter()
@@ -708,7 +842,7 @@ def main() -> int:
         exit_code = 2
 
     canonical_payload = {
-        "protocol": "WitnessGate-v1.1-cli | Cascade-3Layers | Recallibra v3.2",
+        "protocol": "WitnessGate-v0.9 (v1.2-cli) | Cascade-3Layers + ConflictDiagnosis | Recallibra v3.2",
         "deterministic_zero_rng": True,
         "inputs": {
             "file_v1_name": p1.name,
@@ -726,6 +860,7 @@ def main() -> int:
         "exit_code": exit_code,
         "max_exposure_found": max_exposure,
         "final_witness": final_witness,
+        "conflict_diagnosis": l3.get("conflict_diagnosis") if linear_ok else None,
         "layer1_structural": l1,
         "layer2_zero_rng": l2,
         "layer3_milp_adversarial": l3,
@@ -759,9 +894,20 @@ def main() -> int:
     print(f"Peor exposición      : {max_exposure}")
     if final_witness is not None:
         print(f"Witness exacto       : {final_witness}")
+    if canonical_payload.get("conflict_diagnosis"):
+        print(f"Diagnóstico mínimo   : {canonical_payload['conflict_diagnosis']['summary_es']}")
     print(f"Certificado JSON     : {out_path.resolve()}")
     print(f"SHA-256 determinista : {cert_sha256}")
     print("=" * 88)
+
+    summary_md = render_step_summary_md(canonical_payload, cert_sha256)
+    gh_summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+    if gh_summary_path:
+        with open(gh_summary_path, "a", encoding="utf-8") as sf:
+            sf.write(summary_md)
+    if args.summary_md:
+        Path(args.summary_md).write_text(summary_md, encoding="utf-8")
+
     return exit_code
 
 

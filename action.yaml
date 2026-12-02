@@ -1,5 +1,5 @@
-name: "Witness Gate v0.8"
-description: "Auditoria determinista de derivas de configuracion (YAML/JSON) y equivalencia formal de reglas Python (AST -> MILP) con sello SHA-256."
+name: "Witness Gate v0.9"
+description: "Auditoria determinista de derivas (YAML/JSON) y equivalencia formal Python (AST -> MILP) con diagnostico minimo de conflicto en GITHUB_STEP_SUMMARY y sello SHA-256."
 
 inputs:
   mode:
